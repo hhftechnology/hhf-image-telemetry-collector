@@ -1,0 +1,73 @@
+name: Native recipe acceptance (non-publishable)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-recipe-acceptance
+  cancel-in-progress: false
+jobs:
+  native:
+    name: native-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Refuse dispatch outside exact owner recipe main
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REPOSITORY" = hhftechnology/hhf-image-telemetry-collector
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver: docker-container
+          driver-opts: image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-flags: --debug=false
+      - name: Test native guard and install pinned native security scanners
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python3 -B -m unittest discover -s tests -p 'test_native.py' -v
+          mkdir "$RUNNER_TEMP/scanners"
+          case "$ARCH" in
+            amd64) syft_sha=8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8; grype_sha=eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe ;;
+            arm64) syft_sha=3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2; grype_sha=aa47fcf12b17facbb55c7d620ce2eb819e2bc4a2fd3f1b5a67c416532cb5f145 ;;
+            *) exit 1 ;;
+          esac
+          curl -fLsS --retry 2 --proto '=https' --max-time 300 "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_${ARCH}.tar.gz" -o "$RUNNER_TEMP/syft.tgz"
+          curl -fLsS --retry 2 --proto '=https' --max-time 300 "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_${ARCH}.tar.gz" -o "$RUNNER_TEMP/grype.tgz"
+          echo "$syft_sha  $RUNNER_TEMP/syft.tgz" | sha256sum -c -
+          echo "$grype_sha  $RUNNER_TEMP/grype.tgz" | sha256sum -c -
+          tar -xOzf "$RUNNER_TEMP/syft.tgz" syft > "$RUNNER_TEMP/scanners/syft"
+          tar -xOzf "$RUNNER_TEMP/grype.tgz" grype > "$RUNNER_TEMP/scanners/grype"
+          chmod 0755 "$RUNNER_TEMP/scanners/syft" "$RUNNER_TEMP/scanners/grype"
+      - name: Build, smoke-test and scan locally
+        env:
+          ARCH: ${{ matrix.arch }}
+          BUILDER: ${{ steps.builder.outputs.name }}
+          RECIPE_REPOSITORY: hhftechnology/hhf-image-telemetry-collector
+          RECIPE_DOCKERFILE: Dockerfile
+        run: python3 -B tests/native.py
+      - name: Upload only non-publishable receipt and scanner evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-receipt-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native-receipt.json
+            ${{ runner.temp }}/sbom.syft.json
+            ${{ runner.temp }}/grype.json
+          if-no-files-found: error
+          retention-days: 14
